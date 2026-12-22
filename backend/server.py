@@ -1,0 +1,492 @@
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import tempfile
+import time
+import traceback
+
+from fastapi import FastAPI, File, HTTPException, Response, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel
+
+import chat_store
+import store
+from config import (
+    CHAT_MODEL,
+    EMBED_MODEL,
+    VISION_MODEL,
+    chat_client,
+    setup_logging,
+    tuned_chat_model,
+)
+from extract import SUPPORTED_EXTENSIONS
+from harness import run_agent, run_agent_stream, warmup
+from index import index_file, indexer
+from organize import apply_moves, suggest
+from permissions import grant_folder, list_granted, pick_folder, revoke_folder
+from retrieve import drop_document
+import visuals
+
+setup_logging()
+log = logging.getLogger("ada.server")
+
+app = FastAPI(title="Ada backend")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.on_event("startup")
+def _startup() -> None:
+
+
+    orphans = store.purge_orphan_chunks()
+    if orphans:
+        log.info("purged %d orphaned chunks", orphans)
+    indexer.start()
+
+
+    asyncio.get_event_loop().run_in_executor(None, warmup)
+
+
+@app.on_event("shutdown")
+def _shutdown() -> None:
+    indexer.stop()
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request, exc):
+    log.error("unhandled error on %s: %s\n%s", request.url.path, exc, traceback.format_exc())
+    return JSONResponse(status_code=500, content={"error": str(exc)})
+
+
+@app.get("/health")
+def health():
+    ok, detail = True, "ok"
+    try:
+        chat_client().models.list()
+    except Exception as e:
+        ok, detail = False, str(e)
+    return {
+        "status": "ok" if ok else "degraded",
+        "model_backend_reachable": ok,
+        "detail": detail,
+        "chat_model": CHAT_MODEL,
+        "vision_model": VISION_MODEL,
+        "embed_model": EMBED_MODEL,
+        "index": indexer.status(),
+    }
+
+
+@app.get("/sessions")
+def sessions_list():
+    return {"sessions": chat_store.list_sessions()}
+
+
+@app.post("/sessions")
+def sessions_create():
+    return chat_store.create_session()
+
+
+@app.get("/sessions/{session_id}/messages")
+def sessions_messages(session_id: str):
+    return {"messages": chat_store.get_messages(session_id)}
+
+
+@app.delete("/sessions/{session_id}")
+def sessions_delete(session_id: str):
+    chat_store.delete_session(session_id)
+    return {"deleted": session_id}
+
+
+class RenameRequest(BaseModel):
+    title: str
+
+
+@app.patch("/sessions/{session_id}")
+def sessions_rename(session_id: str, req: RenameRequest):
+    renamed = chat_store.rename_session(session_id, req.title)
+    if not renamed:
+        raise HTTPException(404, f"no session {session_id}")
+    return renamed
+
+
+class ChatRequest(BaseModel):
+    session_id: str
+    message: str
+    attachments: list[str] = []
+
+
+@app.post("/chat")
+def chat(req: ChatRequest):
+    history = chat_store.get_messages(req.session_id)
+    result = run_agent(req.message, history=history, session_id=req.session_id, attachments=req.attachments)
+    user_entry = req.message
+    if req.attachments:
+        user_entry += f"\n[Attached: {', '.join(req.attachments)}]"
+    chat_store.add_message(req.session_id, "user", user_entry)
+    chat_store.add_message(req.session_id, "assistant", result["answer"])
+    return result
+
+
+@app.post("/chat/stream")
+def chat_stream(req: ChatRequest):
+    history = chat_store.get_messages(req.session_id)
+
+    def events():
+        answer = ""
+        try:
+            for ev in run_agent_stream(
+                req.message,
+                history=history,
+                session_id=req.session_id,
+                attachments=req.attachments,
+            ):
+                if ev["t"] == "done":
+                    answer = ev["answer"]
+                yield f"data: {json.dumps(ev)}\n\n"
+        except Exception as e:
+            log.exception("stream failed")
+            yield f"data: {json.dumps({'t': 'error', 'message': str(e)})}\n\n"
+        finally:
+
+
+            user_entry = req.message
+            if req.attachments:
+                user_entry += f"\n[Attached: {', '.join(req.attachments)}]"
+            chat_store.add_message(req.session_id, "user", user_entry)
+            if answer:
+                chat_store.add_message(req.session_id, "assistant", answer)
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/ingest")
+def list_uploaded():
+    uploads_dir = store.DATA_DIR / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    conn = store.connect()
+    try:
+        rows = conn.execute(
+            "SELECT path, ext, state, pages, chunks, error, updated_at FROM files "
+            "WHERE root = ? ORDER BY updated_at DESC",
+            (str(uploads_dir),),
+        ).fetchall()
+        items = []
+        for r in rows:
+            d = dict(r)
+            d["filename"] = os.path.basename(d["path"])
+            items.append(d)
+        return {"uploads": items}
+    finally:
+        conn.close()
+
+
+@app.post("/ingest")
+async def ingest(files: list[UploadFile] = File(...)):
+    uploads_dir = store.DATA_DIR / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    grant_folder(str(uploads_dir))
+
+    results = []
+    for upload in files:
+        safe_name = os.path.basename(upload.filename or f"upload_{int(time.time())}.bin")
+        dest_path = str(uploads_dir / safe_name)
+
+        content = await upload.read()
+        file_hash = hashlib.sha256(content).hexdigest()
+
+        # Deduplication: if identical file is already indexed, keep 1 unique copy in knowledge base
+        existing = store.find_by_file_hash(file_hash)
+        if existing and existing.get("state") == "indexed":
+            log.info("File with hash %s already indexed as %s. Preserving single copy.", file_hash[:8], existing["path"])
+            results.append({
+                "state": "indexed",
+                "pages": existing.get("pages", 0),
+                "chunks": existing.get("chunks", 0),
+                "doc_id": existing.get("doc_id"),
+                "filename": os.path.basename(existing["path"]),
+                "path": existing["path"],
+                "file_hash": file_hash,
+                "duplicate": True,
+                "message": f"Identical file already indexed as {os.path.basename(existing['path'])}. Retaining 1 unique copy.",
+            })
+            continue
+
+        with open(dest_path, "wb") as f:
+            f.write(content)
+
+        st = os.stat(dest_path)
+        ext = os.path.splitext(dest_path)[1].lower().lstrip(".") or "noext"
+
+        conn = store.connect()
+        try:
+            conn.execute(
+                "INSERT INTO files (path, root, size, mtime, ext, state, updated_at, file_hash) "
+                "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET "
+                "size=excluded.size, mtime=excluded.mtime, ext=excluded.ext, updated_at=excluded.updated_at, file_hash=excluded.file_hash",
+                (dest_path, str(uploads_dir), st.st_size, st.st_mtime, ext, "pending", time.time(), file_hash),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        info = index_file(dest_path, use_ocr=True, file_hash=file_hash)
+        store.mark(
+            dest_path,
+            info.get("state", "indexed"),
+            pages=info.get("pages", 0),
+            chunks=info.get("chunks", 0),
+            error=info.get("error"),
+            indexed_mtime=st.st_mtime,
+            doc_id=info.get("doc_id"),
+            file_hash=file_hash,
+        )
+        info["filename"] = safe_name
+        info["path"] = dest_path
+        info["file_hash"] = file_hash
+        results.append(info)
+    return {"ingested": results}
+
+
+@app.delete("/ingest/{filename}")
+def ingest_delete(filename: str):
+    uploads_dir = store.DATA_DIR / "uploads"
+    target_path = str(uploads_dir / filename)
+
+    conn = store.connect()
+    try:
+        rows = conn.execute(
+            "SELECT path FROM files WHERE path = ? OR path LIKE ?",
+            (target_path, f"%{filename}"),
+        ).fetchall()
+        matching_paths = [r["path"] for r in rows]
+    finally:
+        conn.close()
+
+    if not matching_paths and os.path.exists(target_path):
+        matching_paths = [target_path]
+
+    for p in matching_paths:
+        drop_document(p)
+        store.forget(p)
+        if os.path.exists(p):
+            try:
+                os.remove(p)
+            except Exception as e:
+                log.warning("Could not delete file %s: %s", p, e)
+
+    if os.path.exists(target_path):
+        try:
+            os.remove(target_path)
+        except Exception:
+            pass
+
+
+    from eval_rag import DEFAULT_RESULTS
+
+    if DEFAULT_RESULTS.exists():
+        try:
+            with open(DEFAULT_RESULTS, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            src = data.get("benchmark_summary", {}).get("source_pdf", "")
+            if filename in src or any(p in src for p in matching_paths):
+                os.remove(DEFAULT_RESULTS)
+        except Exception:
+            pass
+
+    return {"deleted": filename, "paths_removed": matching_paths}
+
+
+@app.get("/documents/{filename}/info")
+def document_info(filename: str):
+    info = visuals.get_document_info(filename)
+    if not info:
+        raise HTTPException(404, f"Document not found: {filename}")
+    return info
+
+
+@app.get("/documents/{filename}/page/{page}")
+def document_page_image(filename: str, page: int, scale: float = 1.5):
+    rendered = visuals.render_document_page_png(filename, page, scale=scale)
+    if not rendered:
+        raise HTTPException(404, f"Could not render page {page} of {filename}")
+    data, media_type = rendered
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+@app.get("/documents/{filename}/media/{media_id}")
+def document_media_image(filename: str, media_id: str):
+    if not visuals.resolve_document_path(filename):
+        raise HTTPException(404, f"Document not found: {filename}")
+    media = visuals.get_media_file(media_id)
+    if not media:
+        raise HTTPException(404, f"Media not found: {media_id}")
+    data, media_type = media
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+@app.get("/documents/{filename}/tables")
+def document_tables(filename: str, max_tables: int = 12, max_rows: int = 50):
+    if not visuals.resolve_document_path(filename):
+        raise HTTPException(404, f"Document not found: {filename}")
+    tables = visuals.extract_document_tables(filename, max_tables=max_tables, max_rows=max_rows)
+    return {"filename": filename, "tables": tables}
+
+
+@app.get("/folders")
+def folders():
+    return {"granted": list_granted(), "index": indexer.status()}
+
+
+@app.post("/folders/pick")
+def folders_pick():
+    folder = pick_folder()
+    if not folder:
+        return {"picked": None, "granted": list_granted()}
+    return {"picked": folder, "granted": grant_folder(folder)}
+
+
+class FolderRequest(BaseModel):
+    folder: str
+
+
+@app.post("/folders/refresh")
+def folders_refresh(req: FolderRequest):
+    if not req.folder:
+        raise HTTPException(400, "folder is required")
+    if req.folder not in list_granted():
+        raise HTTPException(403, f"{req.folder} was not granted to Ada")
+    scan = store.scan_folder(req.folder, SUPPORTED_EXTENSIONS)
+    indexer.start()
+    suggestion = suggest(req.folder)
+    return {
+        "scan": scan,
+        "index": indexer.status(),
+        "suggestions": suggestion["items"],
+        "suggestions_total": suggestion["total_candidates"],
+        "suggestions_truncated": suggestion["truncated"],
+        "dedup_skipped": suggestion["dedup_skipped"],
+    }
+
+
+@app.get("/index/status")
+def index_status(folder: str | None = None):
+    status = indexer.status()
+    if folder:
+        status.update(store.queue_stats(os.path.abspath(folder)))
+    return status
+
+
+@app.get("/index/files")
+def index_files(folder: str | None = None, limit: int = 200):
+    files = store.list_indexed(os.path.abspath(folder) if folder else None, limit)
+    for f in files:
+        f["filename"] = os.path.basename(f["path"])
+    return {"files": files}
+
+
+@app.delete("/folders")
+def folders_revoke(folder: str):
+    return {"granted": revoke_folder(folder)}
+
+
+class ApplyRequest(BaseModel):
+    rows: list[dict]
+
+
+@app.post("/apply")
+def apply_route(req: ApplyRequest):
+    return apply_moves(req.rows)
+
+
+@app.get("/eval/rag")
+def eval_rag_route(offline: bool = False, force_refresh: bool = False, pdf: str | None = None):
+    from eval_rag import DEFAULT_RESULTS, run_rag_evaluation
+
+    if not force_refresh and not pdf and DEFAULT_RESULTS.exists():
+        try:
+            with open(DEFAULT_RESULTS, "r", encoding="utf-8") as f:
+                cached = json.load(f)
+                if cached and cached.get("status") in ("success", "no_uploaded_pdfs"):
+                    return cached
+        except Exception:
+            pass
+    return run_rag_evaluation(pdf_path=pdf, offline=offline, quiet=True)
+
+
+@app.post("/eval/rag")
+def eval_rag_post_route(offline: bool = False, pdf: str | None = None):
+    from eval_rag import run_rag_evaluation
+
+    return run_rag_evaluation(pdf_path=pdf, offline=offline, quiet=True)
+
+
+@app.post("/eval/rag/upload")
+async def eval_rag_upload_route(file: UploadFile = File(...)):
+    from eval_rag import run_rag_evaluation
+
+    uploads_dir = store.DATA_DIR / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    grant_folder(str(uploads_dir))
+
+    safe_name = os.path.basename(file.filename or "uploaded.pdf")
+    file_path = str(uploads_dir / safe_name)
+    content = await file.read()
+    file_hash = hashlib.sha256(content).hexdigest()
+
+    # Deduplication: if already indexed, reuse the indexed document
+    existing = store.find_by_file_hash(file_hash)
+    if existing and existing.get("state") == "indexed":
+        log.info("eval_rag_upload: identical file already indexed as %s. Evaluating on existing doc.", existing["path"])
+        return run_rag_evaluation(pdf_path=existing["path"], quiet=True)
+
+    with open(file_path, "wb") as f:
+        f.write(content)
+
+    st = os.stat(file_path)
+    ext = os.path.splitext(file_path)[1].lower().lstrip(".") or "pdf"
+
+    conn = store.connect()
+    try:
+        conn.execute(
+            "INSERT INTO files (path, root, size, mtime, ext, state, updated_at, file_hash) "
+            "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET "
+            "size=excluded.size, mtime=excluded.mtime, ext=excluded.ext, updated_at=excluded.updated_at, file_hash=excluded.file_hash",
+            (file_path, str(uploads_dir), st.st_size, st.st_mtime, ext, "pending", time.time(), file_hash),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    info = index_file(file_path, use_ocr=True, file_hash=file_hash)
+    store.mark(
+        file_path,
+        info.get("state", "indexed"),
+        pages=info.get("pages", 0),
+        chunks=info.get("chunks", 0),
+        error=info.get("error"),
+        indexed_mtime=st.st_mtime,
+        doc_id=info.get("doc_id"),
+        file_hash=file_hash,
+    )
+
+    return run_rag_evaluation(pdf_path=file_path, quiet=True)
